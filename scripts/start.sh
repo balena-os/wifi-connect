@@ -24,14 +24,12 @@ has_connection() {
     iwgetid -r
 }
 
-# Run WiFi Connect in its own process group, so that anything it leaves behind
-# when it dies abnormally (e.g. dnsmasq) can be cleaned up, and forward stop
-# signals to it so it can tear down the hotspot itself.
+# Run WiFi Connect in the background so that stop signals can be forwarded to
+# it, letting it tear down the hotspot itself. If it dies abnormally, the next
+# run cleans up the hotspot profile and dnsmasq it left behind.
 run_wifi_connect() {
-    set -m
     ./wifi-connect &
     wifi_connect_pid=$!
-    set +m
     # A stop signal that arrived before the PID was known was not forwarded
     if [ -n "$stopping" ]; then
         kill -TERM "$wifi_connect_pid" 2>/dev/null
@@ -45,7 +43,6 @@ run_wifi_connect() {
         status=$?
     done
 
-    kill -TERM -- "-$wifi_connect_pid" 2>/dev/null
     wifi_connect_pid=
     return "$status"
 }
