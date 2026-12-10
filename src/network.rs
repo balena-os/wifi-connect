@@ -58,7 +58,12 @@ impl NetworkCommandHandler {
         let manager = NetworkManager::new();
         debug!("NetworkManager connection initialized");
 
-        let device = find_device(&manager, &config.interface)?;
+        // At boot NetworkManager may still be adding and removing devices, e.g.
+        // container veth interfaces. Listing devices fails outright if one of
+        // them vanishes mid-listing, so retry before giving up.
+        let device = with_retries("Finding WiFi device", 10, Duration::from_secs(1), || {
+            find_device(&manager, &config.interface)
+        })?;
 
         let access_points = get_access_points(&device)?;
 
@@ -476,24 +481,32 @@ fn create_portal(device: &Device, config: &Config) -> Result<Connection> {
 }
 
 fn recreate_portal(device: &Device, config: &Config) -> Result<Connection> {
-    let attempts_allowed = 5;
+    with_retries(
+        "Re-creating access point",
+        5,
+        Duration::from_secs(2),
+        || create_portal(device, config),
+    )
+}
+
+fn with_retries<T, F>(action: &str, attempts_allowed: u32, delay: Duration, mut f: F) -> Result<T>
+where
+    F: FnMut() -> Result<T>,
+{
     let mut attempt = 1;
 
     loop {
-        match create_portal(device, config) {
-            Ok(connection) => return Ok(connection),
+        match f() {
+            Ok(value) => return Ok(value),
             Err(e) => {
                 if attempt >= attempts_allowed {
                     return Err(e);
                 }
 
-                warn!(
-                    "Re-creating access point failed (attempt #{}): {}",
-                    attempt, e
-                );
+                warn!("{} failed (attempt #{}): {}", action, attempt, e);
 
                 attempt += 1;
-                thread::sleep(Duration::from_secs(2));
+                thread::sleep(delay);
             }
         }
     }
