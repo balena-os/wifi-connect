@@ -213,15 +213,33 @@ impl NetworkCommandHandler {
     }
 
     fn connect(&mut self, ssid: &str, identity: &str, passphrase: &str) -> Result<bool> {
-        delete_existing_connections_to_same_network(&self.manager, ssid);
-
-        if let Some(ref connection) = self.portal_connection {
-            stop_portal(connection, &self.config)?;
+        // A connect request is client-controlled input: reject anything that
+        // was not offered to the client, before touching any state. In
+        // particular, never act on the portal's own SSID.
+        if ssid == self.config.ssid {
+            warn!("Ignoring request to connect to the portal SSID {:?}", ssid);
+            return Ok(false);
         }
 
-        self.portal_connection = None;
+        if find_access_point(&self.access_points, ssid).is_none() {
+            warn!(
+                "Ignoring request to connect to unknown access point {:?}",
+                ssid
+            );
+            return Ok(false);
+        }
 
-        self.access_points = get_access_points(&self.device)?;
+        delete_existing_connections_to_same_network(&self.manager, ssid);
+
+        // From here on the portal is down, so failures must not be fatal until
+        // the portal has been re-created.
+        if let Some(connection) = self.portal_connection.take() {
+            if let Err(e) = stop_portal(&connection, &self.config) {
+                warn!("Stopping access point failed: {}", e);
+            }
+        }
+
+        self.refresh_access_points();
 
         if let Some(access_point) = find_access_point(&self.access_points, ssid) {
             let wifi_device = self.device.as_wifi_device().unwrap();
@@ -262,11 +280,23 @@ impl NetworkCommandHandler {
             }
         }
 
-        self.access_points = get_access_points(&self.device)?;
+        self.refresh_access_points();
 
-        self.portal_connection = Some(create_portal(&self.device, &self.config)?);
+        self.portal_connection = Some(recreate_portal(&self.device, &self.config)?);
 
         Ok(false)
+    }
+
+    fn refresh_access_points(&mut self) {
+        // Keep the previous list if the scan comes back empty: `connect` only
+        // accepts listed SSIDs, so an empty list would block provisioning.
+        match get_access_points(&self.device) {
+            Ok(ref access_points) if access_points.is_empty() => {
+                warn!("No access points found - keeping previous list")
+            }
+            Ok(access_points) => self.access_points = access_points,
+            Err(e) => warn!("Refreshing access points failed: {}", e),
+        }
     }
 }
 
@@ -445,6 +475,30 @@ fn create_portal(device: &Device, config: &Config) -> Result<Connection> {
         .chain_err(|| ErrorKind::CreateCaptivePortal)
 }
 
+fn recreate_portal(device: &Device, config: &Config) -> Result<Connection> {
+    let attempts_allowed = 5;
+    let mut attempt = 1;
+
+    loop {
+        match create_portal(device, config) {
+            Ok(connection) => return Ok(connection),
+            Err(e) => {
+                if attempt >= attempts_allowed {
+                    return Err(e);
+                }
+
+                warn!(
+                    "Re-creating access point failed (attempt #{}): {}",
+                    attempt, e
+                );
+
+                attempt += 1;
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
 fn create_portal_impl(
     device: &Device,
     ssid: &str,
@@ -554,7 +608,12 @@ fn delete_existing_connections_to_same_network(manager: &NetworkManager, ssid: &
     };
 
     for connection in &connections {
-        if is_wifi_connection(connection) && is_same_ssid(connection, ssid) {
+        // Only client profiles: never delete access point profiles, which
+        // include the portal's own hotspot.
+        if is_wifi_connection(connection)
+            && !is_access_point_connection(connection)
+            && is_same_ssid(connection, ssid)
+        {
             info!(
                 "Deleting existing WiFi connection to the same network: {:?}",
                 connection.settings().ssid,
