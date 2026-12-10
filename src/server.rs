@@ -270,7 +270,7 @@ fn parse_connect_request(req: &mut Request) -> IronResult<ConnectRequest> {
     }
 
     let request = if is_json {
-        serde_json::from_slice(&body).ok()
+        parse_connect_json(&body)
     } else {
         parse_connect_form(&body)
     };
@@ -282,6 +282,16 @@ fn parse_connect_request(req: &mut Request) -> IronResult<ConnectRequest> {
             "expected string fields 'ssid', 'identity' and 'passphrase'",
         )
     })
+}
+
+fn parse_connect_json(body: &[u8]) -> Option<ConnectRequest> {
+    // The derived Deserialize also accepts a struct written as an array, e.g.
+    // ["ssid", "identity", "passphrase"]: only accept an object.
+    if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return None;
+    }
+
+    serde_json::from_slice(body).ok()
 }
 
 fn parse_connect_form(body: &[u8]) -> Option<ConnectRequest> {
