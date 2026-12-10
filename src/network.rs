@@ -65,7 +65,7 @@ impl NetworkCommandHandler {
             find_device(&manager, &config.interface)
         })?;
 
-        let access_points = get_access_points(&device)?;
+        let access_points = get_access_points(&device, &config.ssid)?;
 
         let portal_connection = Some(create_portal(&device, config)?);
 
@@ -295,7 +295,7 @@ impl NetworkCommandHandler {
     fn refresh_access_points(&mut self) {
         // Keep the previous list if the scan comes back empty: `connect` only
         // accepts listed SSIDs, so an empty list would block provisioning.
-        match get_access_points(&self.device) {
+        match get_access_points(&self.device, &self.config.ssid) {
             Ok(ref access_points) if access_points.is_empty() => {
                 warn!("No access points found - keeping previous list")
             }
@@ -389,11 +389,11 @@ fn find_wifi_managed_device(devices: Vec<Device>) -> Result<Option<Device>> {
     Ok(None)
 }
 
-fn get_access_points(device: &Device) -> Result<Vec<AccessPoint>> {
-    get_access_points_impl(device).chain_err(|| ErrorKind::NoAccessPoints)
+fn get_access_points(device: &Device, portal_ssid: &str) -> Result<Vec<AccessPoint>> {
+    get_access_points_impl(device, portal_ssid).chain_err(|| ErrorKind::NoAccessPoints)
 }
 
-fn get_access_points_impl(device: &Device) -> Result<Vec<AccessPoint>> {
+fn get_access_points_impl(device: &Device, portal_ssid: &str) -> Result<Vec<AccessPoint>> {
     let retries_allowed = 10;
     let mut retries = 0;
 
@@ -412,12 +412,24 @@ fn get_access_points_impl(device: &Device) -> Result<Vec<AccessPoint>> {
         // Remove access points without SSID (hidden)
         access_points.retain(|ap| !ap.ssid().as_str().unwrap().is_empty());
 
+        // Never offer the portal's own SSID. While a hotspot from an earlier
+        // run is still being torn down, NetworkManager may list only that.
+        access_points.retain(|ap| ap.ssid().as_str().unwrap() != portal_ssid);
+
         if !access_points.is_empty() {
             info!(
                 "Access points: {:?}",
                 get_access_points_ssids(&access_points)
             );
             return Ok(access_points);
+        }
+
+        // The list is only as fresh as the last scan, e.g. it may predate the
+        // device leaving access point mode, so ask for a new one (best effort).
+        if retries == 0 {
+            if let Err(e) = wifi_device.request_scan() {
+                debug!("Requesting an access point scan failed: {}", e);
+            }
         }
 
         retries += 1;
