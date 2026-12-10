@@ -1,8 +1,10 @@
 use std::error::Error as StdError;
 use std::fmt;
+use std::io::Read;
 use std::net::Ipv4Addr;
 use std::sync::mpsc::{Receiver, Sender};
 
+use iron::mime::{Mime, SubLevel, TopLevel};
 use iron::modifiers::Redirect;
 use iron::prelude::*;
 use iron::{
@@ -10,12 +12,12 @@ use iron::{
 };
 use iron_cors::CorsMiddleware;
 use mount::Mount;
-use params::{FromValue, Params};
 use path::PathBuf;
 use persistent::Write;
 use router::Router;
 use serde_json;
 use staticfile::Static;
+use url::form_urlencoded;
 
 use errors::*;
 use exit::{exit, ExitResult};
@@ -54,32 +56,6 @@ macro_rules! get_request_ref {
             Err(err) => {
                 error!($err);
                 return Err(IronError::new(err, status::InternalServerError));
-            }
-        }
-    };
-}
-
-macro_rules! get_param {
-    ($params:ident, $param:expr, $ty:ty) => {
-        match $params.get($param) {
-            Some(value) => match <$ty as FromValue>::from_value(value) {
-                Some(converted) => converted,
-                None => {
-                    let err = format!("Unexpected type for '{}'", $param);
-                    error!("{}", err);
-                    return Err(IronError::new(
-                        StringError(err),
-                        status::InternalServerError,
-                    ));
-                }
-            },
-            None => {
-                let err = format!("'{}' not found in request params: {:?}", $param, $params);
-                error!("{}", err);
-                return Err(IronError::new(
-                    StringError(err),
-                    status::InternalServerError,
-                ));
             }
         }
     };
@@ -204,13 +180,11 @@ fn networks(req: &mut Request) -> IronResult<Response> {
 }
 
 fn connect(req: &mut Request) -> IronResult<Response> {
-    let (ssid, identity, passphrase) = {
-        let params = get_request_ref!(req, Params, "Getting request params failed");
-        let ssid = get_param!(params, "ssid", String);
-        let identity = get_param!(params, "identity", String);
-        let passphrase = get_param!(params, "passphrase", String);
-        (ssid, identity, passphrase)
-    };
+    let ConnectRequest {
+        ssid,
+        identity,
+        passphrase,
+    } = parse_connect_request(req)?;
 
     debug!("Incoming `connect` to access point `{}` request", ssid);
 
@@ -227,4 +201,118 @@ fn connect(req: &mut Request) -> IronResult<Response> {
     } else {
         Ok(Response::with(status::Ok))
     }
+}
+
+/// Upper bound for a `/connect` request body. An SSID is at most 32 bytes and
+/// identities and passphrases are short, so this leaves ample room for
+/// encoding overhead while bounding what an unauthenticated client of the open
+/// portal can make the daemon buffer.
+const MAX_CONNECT_BODY_LENGTH: u64 = 8 * 1024;
+
+#[derive(Deserialize)]
+struct ConnectRequest {
+    ssid: String,
+    identity: String,
+    passphrase: String,
+}
+
+/// Parse a `/connect` body into exactly three flat string fields.
+///
+/// Only the UI's JSON body and a classic HTML form post are accepted. The body
+/// is size-capped before it is read in full, and nothing is recursively
+/// materialised or written to disk (unlike the generic `params` plugin, which
+/// accepted multipart uploads and arbitrarily nested keys).
+fn parse_connect_request(req: &mut Request) -> IronResult<ConnectRequest> {
+    let is_json = match req.headers.get::<headers::ContentType>() {
+        Some(&headers::ContentType(Mime(TopLevel::Application, SubLevel::Json, _))) => true,
+        Some(&headers::ContentType(Mime(
+            TopLevel::Application,
+            SubLevel::WwwFormUrlEncoded,
+            _,
+        ))) => false,
+        _ => {
+            return Err(connect_request_error(
+                status::UnsupportedMediaType,
+                "unsupported content type",
+            ))
+        }
+    };
+
+    if let Some(&headers::ContentLength(length)) = req.headers.get::<headers::ContentLength>() {
+        if length > MAX_CONNECT_BODY_LENGTH {
+            return Err(connect_request_error(
+                status::PayloadTooLarge,
+                "request body too large",
+            ));
+        }
+    }
+
+    let mut body = Vec::new();
+
+    if req
+        .body
+        .by_ref()
+        .take(MAX_CONNECT_BODY_LENGTH + 1)
+        .read_to_end(&mut body)
+        .is_err()
+    {
+        return Err(connect_request_error(
+            status::BadRequest,
+            "reading request body failed",
+        ));
+    }
+
+    if body.len() as u64 > MAX_CONNECT_BODY_LENGTH {
+        return Err(connect_request_error(
+            status::PayloadTooLarge,
+            "request body too large",
+        ));
+    }
+
+    let request = if is_json {
+        serde_json::from_slice(&body).ok()
+    } else {
+        parse_connect_form(&body)
+    };
+
+    // Never log the body itself: it carries the passphrase.
+    request.ok_or_else(|| {
+        connect_request_error(
+            status::BadRequest,
+            "expected string fields 'ssid', 'identity' and 'passphrase'",
+        )
+    })
+}
+
+fn parse_connect_form(body: &[u8]) -> Option<ConnectRequest> {
+    let mut ssid = None;
+    let mut identity = None;
+    let mut passphrase = None;
+
+    for (key, value) in form_urlencoded::parse(body) {
+        let field = match &*key {
+            "ssid" => &mut ssid,
+            "identity" => &mut identity,
+            "passphrase" => &mut passphrase,
+            _ => continue,
+        };
+
+        if field.is_some() {
+            return None;
+        }
+
+        *field = Some(value.into_owned());
+    }
+
+    Some(ConnectRequest {
+        ssid: ssid?,
+        identity: identity?,
+        passphrase: passphrase?,
+    })
+}
+
+fn connect_request_error(status: status::Status, message: &str) -> IronError {
+    let err = format!("Invalid `connect` request: {}", message);
+    warn!("{}", err);
+    IronError::new(StringError(err), status)
 }
