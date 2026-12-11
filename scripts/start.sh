@@ -20,13 +20,77 @@ export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/host/run/dbus/system_bus_socket
 # wget --spider http://google.com 2>&1
 
 # 4. Is there an active WiFi connection?
-iwgetid -r
+has_connection() {
+    iwgetid -r
+}
 
-if [ $? -eq 0 ]; then
-    printf 'Skipping WiFi Connect\n'
-else
+# Run WiFi Connect in the background so that stop signals can be forwarded to
+# it, letting it tear down the hotspot itself. If it dies abnormally, the next
+# run cleans up the hotspot profile and dnsmasq it left behind.
+run_wifi_connect() {
+    ./wifi-connect &
+    wifi_connect_pid=$!
+    # A stop signal that arrived before the PID was known was not forwarded
+    if [ -n "$stopping" ]; then
+        kill -TERM "$wifi_connect_pid" 2>/dev/null
+    fi
+
+    wait "$wifi_connect_pid"
+    status=$?
+    # A forwarded signal interrupts wait: keep waiting for the real exit status
+    while kill -0 "$wifi_connect_pid" 2>/dev/null; do
+        wait "$wifi_connect_pid"
+        status=$?
+    done
+
+    wifi_connect_pid=
+    return "$status"
+}
+
+stopping=
+wifi_connect_pid=
+trap 'stopping=1; [ -n "$wifi_connect_pid" ] && kill -TERM "$wifi_connect_pid" 2>/dev/null' TERM INT
+
+# WiFi Connect exits with 0 once connected, on timeout or when asked to stop.
+# Restart it if it is killed by a signal (crash, abort or OOM kill), so a single
+# crash cannot leave the device with neither WiFi nor a portal. Other non-zero
+# exits are errors that may be permanent (e.g. no WiFi device), so retry those a
+# few times and then carry on to the application.
+error_restarts_allowed=5
+error_restarts=0
+
+while [ -z "$stopping" ]; do
+    if has_connection; then
+        printf 'Skipping WiFi Connect\n'
+        break
+    fi
+
     printf 'Starting WiFi Connect\n'
-    ./wifi-connect
+    run_wifi_connect
+    status=$?
+
+    if [ "$status" -eq 0 ] || [ -n "$stopping" ]; then
+        break
+    fi
+
+    if [ "$status" -le 128 ]; then
+        error_restarts=$((error_restarts + 1))
+        if [ "$error_restarts" -gt "$error_restarts_allowed" ]; then
+            printf 'WiFi Connect failed with status %s, giving up\n' "$status"
+            break
+        fi
+    fi
+
+    printf 'WiFi Connect exited with status %s, restarting in 5 seconds\n' "$status"
+    # Run sleep in the background so a stop signal interrupts the wait
+    sleep 5 &
+    wait $!
+done
+
+trap - TERM INT
+
+if [ -n "$stopping" ]; then
+    exit 0
 fi
 
 # Start your application here.

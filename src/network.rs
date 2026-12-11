@@ -58,9 +58,14 @@ impl NetworkCommandHandler {
         let manager = NetworkManager::new();
         debug!("NetworkManager connection initialized");
 
-        let device = find_device(&manager, &config.interface)?;
+        // At boot NetworkManager may still be adding and removing devices, e.g.
+        // container veth interfaces. Listing devices fails outright if one of
+        // them vanishes mid-listing, so retry before giving up.
+        let device = with_retries("Finding WiFi device", 10, Duration::from_secs(1), || {
+            find_device(&manager, &config.interface)
+        })?;
 
-        let access_points = get_access_points(&device)?;
+        let access_points = get_access_points(&device, &config.ssid)?;
 
         let portal_connection = Some(create_portal(&device, config)?);
 
@@ -213,15 +218,33 @@ impl NetworkCommandHandler {
     }
 
     fn connect(&mut self, ssid: &str, identity: &str, passphrase: &str) -> Result<bool> {
-        delete_existing_connections_to_same_network(&self.manager, ssid);
-
-        if let Some(ref connection) = self.portal_connection {
-            stop_portal(connection, &self.config)?;
+        // A connect request is client-controlled input: reject anything that
+        // was not offered to the client, before touching any state. In
+        // particular, never act on the portal's own SSID.
+        if ssid == self.config.ssid {
+            warn!("Ignoring request to connect to the portal SSID {:?}", ssid);
+            return Ok(false);
         }
 
-        self.portal_connection = None;
+        if find_access_point(&self.access_points, ssid).is_none() {
+            warn!(
+                "Ignoring request to connect to unknown access point {:?}",
+                ssid
+            );
+            return Ok(false);
+        }
 
-        self.access_points = get_access_points(&self.device)?;
+        delete_existing_connections_to_same_network(&self.manager, ssid);
+
+        // From here on the portal is down, so failures must not be fatal until
+        // the portal has been re-created.
+        if let Some(connection) = self.portal_connection.take() {
+            if let Err(e) = stop_portal(&connection, &self.config) {
+                warn!("Stopping access point failed: {}", e);
+            }
+        }
+
+        self.refresh_access_points();
 
         if let Some(access_point) = find_access_point(&self.access_points, ssid) {
             let wifi_device = self.device.as_wifi_device().unwrap();
@@ -262,11 +285,23 @@ impl NetworkCommandHandler {
             }
         }
 
-        self.access_points = get_access_points(&self.device)?;
+        self.refresh_access_points();
 
-        self.portal_connection = Some(create_portal(&self.device, &self.config)?);
+        self.portal_connection = Some(recreate_portal(&self.device, &self.config)?);
 
         Ok(false)
+    }
+
+    fn refresh_access_points(&mut self) {
+        // Keep the previous list if the scan comes back empty: `connect` only
+        // accepts listed SSIDs, so an empty list would block provisioning.
+        match get_access_points(&self.device, &self.config.ssid) {
+            Ok(ref access_points) if access_points.is_empty() => {
+                warn!("No access points found - keeping previous list")
+            }
+            Ok(access_points) => self.access_points = access_points,
+            Err(e) => warn!("Refreshing access points failed: {}", e),
+        }
     }
 }
 
@@ -354,11 +389,11 @@ fn find_wifi_managed_device(devices: Vec<Device>) -> Result<Option<Device>> {
     Ok(None)
 }
 
-fn get_access_points(device: &Device) -> Result<Vec<AccessPoint>> {
-    get_access_points_impl(device).chain_err(|| ErrorKind::NoAccessPoints)
+fn get_access_points(device: &Device, portal_ssid: &str) -> Result<Vec<AccessPoint>> {
+    get_access_points_impl(device, portal_ssid).chain_err(|| ErrorKind::NoAccessPoints)
 }
 
-fn get_access_points_impl(device: &Device) -> Result<Vec<AccessPoint>> {
+fn get_access_points_impl(device: &Device, portal_ssid: &str) -> Result<Vec<AccessPoint>> {
     let retries_allowed = 10;
     let mut retries = 0;
 
@@ -377,12 +412,24 @@ fn get_access_points_impl(device: &Device) -> Result<Vec<AccessPoint>> {
         // Remove access points without SSID (hidden)
         access_points.retain(|ap| !ap.ssid().as_str().unwrap().is_empty());
 
+        // Never offer the portal's own SSID. While a hotspot from an earlier
+        // run is still being torn down, NetworkManager may list only that.
+        access_points.retain(|ap| ap.ssid().as_str().unwrap() != portal_ssid);
+
         if !access_points.is_empty() {
             info!(
                 "Access points: {:?}",
                 get_access_points_ssids(&access_points)
             );
             return Ok(access_points);
+        }
+
+        // The list is only as fresh as the last scan, e.g. it may predate the
+        // device leaving access point mode, so ask for a new one (best effort).
+        if retries == 0 {
+            if let Err(e) = wifi_device.request_scan() {
+                debug!("Requesting an access point scan failed: {}", e);
+            }
         }
 
         retries += 1;
@@ -443,6 +490,38 @@ fn create_portal(device: &Device, config: &Config) -> Result<Connection> {
 
     create_portal_impl(device, &config.ssid, &config.gateway, &portal_passphrase)
         .chain_err(|| ErrorKind::CreateCaptivePortal)
+}
+
+fn recreate_portal(device: &Device, config: &Config) -> Result<Connection> {
+    with_retries(
+        "Re-creating access point",
+        5,
+        Duration::from_secs(2),
+        || create_portal(device, config),
+    )
+}
+
+fn with_retries<T, F>(action: &str, attempts_allowed: u32, delay: Duration, mut f: F) -> Result<T>
+where
+    F: FnMut() -> Result<T>,
+{
+    let mut attempt = 1;
+
+    loop {
+        match f() {
+            Ok(value) => return Ok(value),
+            Err(e) => {
+                if attempt >= attempts_allowed {
+                    return Err(e);
+                }
+
+                warn!("{} failed (attempt #{}): {}", action, attempt, e);
+
+                attempt += 1;
+                thread::sleep(delay);
+            }
+        }
+    }
 }
 
 fn create_portal_impl(
@@ -554,7 +633,12 @@ fn delete_existing_connections_to_same_network(manager: &NetworkManager, ssid: &
     };
 
     for connection in &connections {
-        if is_wifi_connection(connection) && is_same_ssid(connection, ssid) {
+        // Only client profiles: never delete access point profiles, which
+        // include the portal's own hotspot.
+        if is_wifi_connection(connection)
+            && !is_access_point_connection(connection)
+            && is_same_ssid(connection, ssid)
+        {
             info!(
                 "Deleting existing WiFi connection to the same network: {:?}",
                 connection.settings().ssid,

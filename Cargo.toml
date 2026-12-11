@@ -1,10 +1,11 @@
 [package]
 name = "wifi-connect"
 version = "4.11.91"
-authors = [ "Zahari Petkov <zahari@balena.io>" ]
+authors = [ "hello@balena.io" ]
 description = "Easy WiFi setup for Linux devices from your mobile phone or laptop"
 publish = false
-rust-version = "1.76"
+rust-version = "1.95"
+edition = "2015"
 
 [dependencies]
 clap = "2.24"
@@ -17,10 +18,10 @@ serde = "1.0"
 serde_json = "1.0"
 serde_derive = "1.0"
 persistent = "0.4"
-params = "0.8"
 log = "0.3"
 env_logger = "0.4"
 nix = "0.25"
+url = "1.7"
 
 [dependencies.network-manager]
 git = "https://github.com/balena-io-modules/network-manager.git"
@@ -28,6 +29,10 @@ git = "https://github.com/balena-io-modules/network-manager.git"
 [dependencies.error-chain]
 version = "0.12"
 default-features = false
+
+# error-chain 0.12 (the latest release) emits this cfg from its macros
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(has_error_description_deprecated)"] }
 
 [profile.release]
 lto = true

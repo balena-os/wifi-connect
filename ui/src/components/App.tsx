@@ -4,15 +4,38 @@ import { Navbar, Provider, Container } from 'rendition';
 import { NetworkInfoForm } from './NetworkInfoForm';
 import { Notifications } from './Notifications';
 import { createGlobalStyle } from 'styled-components';
+import { fonts, palette, theme } from '../theme';
 
 const GlobalStyle = createGlobalStyle`
 	body {
 		margin: 0;
-		font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
-			'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
-			sans-serif;
+		background: ${palette.warmWhite};
+		color: ${palette.plumBlack};
+		font-family: ${fonts.body};
+		letter-spacing: 0.02em;
 		-webkit-font-smoothing: antialiased;
 		-moz-osx-font-smoothing: grayscale;
+	}
+
+	/* Headings: heavy weight with the brand's orange underline */
+	#root h1, #root h2, #root h3 {
+		font-family: ${fonts.display};
+		font-weight: 800;
+		letter-spacing: 0.01em;
+		color: ${palette.plumBlack};
+		text-decoration: underline;
+		text-decoration-color: ${palette.orange};
+		text-decoration-thickness: 2px;
+		text-underline-offset: 0.2em;
+	}
+
+	#root input {
+		color: ${palette.plumBlack};
+		background: transparent;
+	}
+
+	#root button[type='submit']:enabled {
+		color: ${palette.warmWhite};
 	}
 
 	code {
@@ -79,9 +102,9 @@ const App = () => {
 	};
 
 	return (
-		<Provider>
+		<Provider theme={theme}>
 			<GlobalStyle />
-			<Navbar brand={<img src={logo} style={{ height: 30 }} alt="logo" />} />
+			<Navbar brand={<img src={logo} style={{ height: 22 }} alt="balena" />} />
 
 			<Container>
 				<Notifications
