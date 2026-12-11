@@ -30,5 +30,9 @@ git = "https://github.com/balena-io-modules/network-manager.git"
 version = "0.12"
 default-features = false
 
+# error-chain 0.12 (the latest release) emits this cfg from its macros
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(has_error_description_deprecated)"] }
+
 [profile.release]
 lto = true

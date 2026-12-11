@@ -97,7 +97,7 @@ fn is_dnsmasq_with_args(pid: i32, args: &[String]) -> bool {
         .collect::<Vec<_>>();
 
     // cmdline is NUL-terminated, which leaves an empty last element
-    if argv.last().map_or(false, |arg| arg.is_empty()) {
+    if argv.last().is_some_and(|arg| arg.is_empty()) {
         argv.pop();
     }
 
