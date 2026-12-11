@@ -81,7 +81,7 @@ const App = () => {
 	return (
 		<Provider>
 			<GlobalStyle />
-			<Navbar brand={<img src={logo} style={{ height: 30 }} alt="logo" />} />
+			<Navbar brand={<img src={logo} style={{ height: 22 }} alt="balena" />} />
 
 			<Container>
 				<Notifications
