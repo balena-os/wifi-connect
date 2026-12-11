@@ -1,4 +1,207 @@
 - commits:
+    - subject: Only accept a JSON object as the /connect body
+      hash: d161591418acc9f0055c9401ae15373e045cd13c
+      body: |
+        The derived Deserialize for the connect request also accepts a struct
+        written as an array, so ["ssid", "identity", "passphrase"] was accepted.
+        Reject JSON bodies that are not an object.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Sam Duffield
+      nested: []
+    - subject: Stop a stale dnsmasq left by an earlier run before starting dnsmasq
+      hash: c62310d8a69f484368726645773a3f3e2e34ec28
+      body: |
+        When wifi-connect died abnormally, its dnsmasq kept running, and after
+        start.sh restarted wifi-connect the new dnsmasq failed with:
+
+          dnsmasq: failed to create listening socket for 192.168.42.1: Address
+          already in use
+
+        start.sh tried to clean up by killing wifi-connect's process group, but
+        dnsmasq calls setsid() even with --keep-in-foreground, so it is never in
+        that group. PR_SET_PDEATHSIG is no alternative either: the kernel clears
+        it when dnsmasq drops root privileges.
+
+        Before starting dnsmasq, stop any process running dnsmasq with exactly
+        the arguments about to be used (SIGTERM, then SIGKILL after 5 seconds).
+        Such a process can only be left over from an earlier run. Other dnsmasq
+        instances are left alone. This works whatever the launcher is.
+
+        Remove the ineffective process group handling from start.sh.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Sam Duffield
+      nested: []
+    - subject: Never list the portal's own SSID as a nearby network
+      hash: bb9e5dbfd2115d035e187d9a6d7e2430bae1d75b
+      body: |
+        At startup wifi-connect deletes a hotspot profile left over from an
+        earlier run, then immediately reads NetworkManager's access point list.
+        If that hotspot was still active, for example because the previous
+        container was SIGKILLed during an update or wifi-connect crashed, the
+        list still holds only the device's own AP until NetworkManager rescans.
+        get_access_points returned as soon as the list was non-empty, so the
+        portal offered only "WiFi Connect" and no nearby networks.
+
+        - Filter out access points with the portal SSID, so a list holding only
+          the old hotspot counts as empty and the existing retry loop waits for
+          real networks.
+        - On the first empty result, ask NetworkManager for a new scan (best
+          effort, failures are logged at debug level).
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Sam Duffield
+      nested: []
+    - subject: Set the package author to hello@balena.io
+      hash: 803dcb3833d42dcf100fd8f51501edea2b760df0
+      body: |
+        Replace the named authors in Cargo.toml. This is also the author shown
+        in wifi-connect --help.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Sam Duffield
+      nested: []
+    - subject: Restart WiFi Connect after an abnormal exit in start.sh
+      hash: 90cb31c1b472a20ecf9bacf7031eeb9e2cee2234
+      body: |
+        If wifi-connect died abnormally (abort, OOM kill or a fatal error), its
+        cleanup never ran: the hotspot profile and the dnsmasq child stayed up
+        with no portal, and start.sh fell through to sleep infinity, leaving the
+        device unconfigurable until it was restarted by hand.
+
+        - Run wifi-connect in its own process group and, once it exits, kill
+          whatever is left of that group (e.g. an orphaned dnsmasq).
+        - Restart it whenever it is killed by a signal. Retry other non-zero
+          exits up to 5 times, 5 seconds apart, then carry on to the
+          application, so errors that cannot fix themselves (e.g. no WiFi
+          device) do not loop forever.
+        - Forward TERM/INT to wifi-connect so it can tear down the hotspot
+          itself, never relaunch it once a stop was requested, and exit instead
+          of falling through to the application.
+
+        Exit status 0 (connected, timed out or stopped) behaves as before.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Sam Duffield
+      nested: []
+    - subject: Bound and strictly parse the /connect request body
+      hash: 31a5f5e4232541bff4e1a20b63db06a584fb9ead
+      body: |
+        POST /connect is unauthenticated and the portal hotspot is open by
+        default. The handler parsed it with the params crate before any check,
+        and no size, depth or content-type limit was set. params buffers whole
+        bodies (bodyparser defaults to 100 MiB), spools multipart uploads to
+        temporary files and builds arbitrarily nested maps by recursion, so a
+        single request with a deeply nested key, or a few concurrent oversized
+        bodies, could overflow the stack or exhaust memory and end the daemon.
+        A missing field also Debug-logged the whole parameter map, passphrase
+        included.
+
+        Replace params with a dedicated parser for the three fields:
+
+        - Accept only application/json (the bundled UI) and
+          application/x-www-form-urlencoded (the pre-React UI and custom UIs);
+          anything else, including multipart, gets 415.
+        - Reject bodies over 8 KiB with 413, from Content-Length before reading
+          and again while reading, which also covers chunked bodies.
+        - Accept only a flat object with string fields ssid, identity and
+          passphrase; missing, duplicate, nested or mistyped fields get 400.
+        - Never log the body.
+
+        Fields are no longer read from the URL query string.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Sam Duffield
+      nested: []
+    - subject: Retry finding the WiFi device at startup
+      hash: b3196590961d09dd92e61f27e7fb34b2272e8f88
+      body: >
+        On a device reboot wifi-connect could exit immediately with:
+
+          Error: D-Bus failure: Get org.freedesktop.NetworkManager.Device::Interface
+          property failed on /org/freedesktop/NetworkManager/Devices/10: Object
+          does not exist at path "/org/freedesktop/NetworkManager/Devices/10"
+
+        Without PORTAL_INTERFACE set, find_device lists every NetworkManager
+
+        device and the network-manager crate then reads each device's Interface
+
+        property. If any device disappears between the listing and the property
+
+        read, the whole lookup fails. This is likely while NetworkManager is
+
+        still settling at boot, for example as balena-engine creates and removes
+
+        veth interfaces for containers starting up. The error ended the process
+
+        before the portal was created, and scripts/start.sh does not restart it,
+
+        so the device was left without a portal until the service was restarted
+
+        by hand. The race predates the /connect hardening and is present in
+
+        v4.11.91.
+
+
+        Retry the device lookup up to 10 times, one second apart, logging each
+
+        failed attempt as a warning, before giving up with the original error.
+
+        This also covers a WiFi device that registers late. A genuinely missing
+
+        or unmanaged device still fails, about 9 seconds later than before.
+
+
+        The retry loop is factored into a with_retries helper, which
+
+        recreate_portal now also uses (same 5 attempts, 2 seconds apart).
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Sam Duffield
+      nested: []
+    - subject: Pin the Rust toolchain to 1.85
+      hash: 1d47ba9783f4bf2b45d9880f5e5c1343981e1eb0
+      body: |
+        Add rust-toolchain.toml pinning 1.85 and raise rust-version to match.
+        Set edition = "2015" explicitly, which was already the implied default.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Sam Duffield
+      nested: []
+    - subject: Prevent /connect from deleting the portal hotspot and killing the daemon
+      hash: ebc200222f8e2e24215cbeef7604dde5ac8872e3
+      body: |
+        A client of the open portal hotspot could POST /connect with the
+        portal's own SSID. delete_existing_connections_to_same_network matched
+        the active AP-mode hotspot profile and deleted it, stop_portal then
+        failed on the missing profile, and the error ended the process, leaving
+        the device with neither WiFi nor a portal.
+
+        - Ignore connect requests for the portal SSID or for SSIDs not in the
+          scanned list, before any state is changed.
+        - Never delete AP-mode profiles when clearing existing profiles for the
+          target network.
+        - Treat stop/scan failures during a connect attempt as non-fatal, keep
+          the previous access point list on an empty or failed scan, and retry
+          re-creating the portal.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Sam Duffield
+      nested: []
+  version: 4.11.92
+  title: ""
+  date: 2026-12-11T07:53:55.948Z
+- commits:
     - subject: Require ca-certificates 20250419+deb13u1 or later
       hash: f56dd5ea59ed64cd9b2eb6daed56cbed8d23b3ff
       body: |
